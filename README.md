@@ -4,7 +4,7 @@ From **"which area?"** → **"which property?"** → **"is the catchment right?"
 
 | | |
 |---|---|
-| **Live demo** | `https://<your-render-service>.onrender.com` ← *replace after deploying (see [Deploy](#deploy-to-render-free))* |
+| **Live demo** | `https://savo-sitescout-6y3n.onrender.com` ← *replace after deploying (see [Deploy](#deploy-to-render-free))* |
 | **Video demo** | `<Google Drive link, "Anyone with the link can view">` |
 | **Stack** | FastAPI · PostgreSQL + PostGIS · H3 · React + Leaflet · any OpenAI-compatible LLM (optional) |
 
