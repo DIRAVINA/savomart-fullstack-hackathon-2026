@@ -165,38 +165,94 @@ def nominatim(db: Session, path: str, params: dict):
             )
             r.raise_for_status()
             data = r.json()
+        except httpx.HTTPStatusError as e:
+            raise GeoError(f"Nominatim refused the request (HTTP {e.response.status_code}).")
         except httpx.HTTPError as e:
-            raise GeoError(f"Geocoder unavailable ({e.__class__.__name__}). Try again or pick cells.")
+            raise GeoError(f"Nominatim unavailable ({e.__class__.__name__}).")
         finally:
             _last_call[0] = time.time()
     _cache_put(db, key[:300], {"data": data})
     return data
 
 
+PHOTON_URL = "https://photon.komoot.io"
+
+
+def photon(db: Session, path: str, params: dict):
+    """Fallback geocoder (OSM data, run by Komoot). Used when Nominatim blocks cloud IPs."""
+    s = get_settings()
+    key = "photon:" + path + ":" + "&".join(f"{k}={params[k]}" for k in sorted(params))
+    cached = _cache_get(db, key[:300], timedelta(days=30))
+    if cached is not None:
+        return cached["data"]
+    try:
+        r = httpx.get(f"{PHOTON_URL}/{path}", params=params, headers={"User-Agent": s.http_user_agent}, timeout=20)
+        r.raise_for_status()
+        data = r.json().get("features", [])
+    except httpx.HTTPError as e:
+        raise GeoError(f"Place search is unavailable right now ({e.__class__.__name__}). "
+                       "Use 'Pick grid cells' instead.")
+    _cache_put(db, key[:300], {"data": data})
+    return data
+
+
+def _photon_search(db: Session, q: str, limit=6):
+    s, w, n, e = CMA_BBOX
+    feats = photon(db, "api", {"q": q if "chennai" in q.lower() else f"{q} Chennai", "limit": limit,
+                               "bbox": f"{w},{s},{e},{n}", "lang": "en"})
+    out = []
+    for f in feats:
+        lon, lat = f["geometry"]["coordinates"][:2]
+        if not in_cma(lat, lon):
+            continue
+        p = f.get("properties", {})
+        label = ", ".join(x for x in [p.get("name"), p.get("district"), p.get("city"), p.get("postcode")] if x)
+        out.append({"lat": lat, "lon": lon, "name": p.get("name"), "label": label, "postcode": p.get("postcode"),
+                    "extent": p.get("extent"), "type": p.get("osm_value")})
+    return out
+
+
+def _cells_from_extent(lat, lon, extent):
+    """Photon gives a bbox [minLon, maxLat, maxLon, minLat] for areas; polyfill it, else 2-ring buffer."""
+    if extent and len(extent) == 4:
+        w, n, e, s = extent
+        poly = {"type": "Polygon", "coordinates": [[[w, s], [e, s], [e, n], [w, n], [w, s]]]}
+        try:
+            cells = polygon_to_cells(poly)
+            if len(cells) >= 4:
+                return cells, "OSM place extent (via Photon)"
+        except GeoError:
+            pass
+    return sorted(h3.grid_disk(h3.latlng_to_cell(lat, lon, SELECT_RES), 2)), \
+        "Place centroid (via Photon) + 2-ring hex buffer (~2 km radius)"
+
+
 def search_places(db: Session, q: str):
     s, w, n, e = CMA_BBOX
-    data = nominatim(
-        db,
-        "search",
-        {
-            "q": q if "chennai" in q.lower() else f"{q}, Chennai",
-            "countrycodes": "in",
-            "viewbox": f"{w},{n},{e},{s}",
-            "bounded": 1,
-            "limit": 6,
-        },
-    )
-    return [
-        {"label": d.get("display_name"), "lat": float(d["lat"]), "lon": float(d["lon"]), "type": d.get("type")}
-        for d in data
-    ]
+    try:
+        data = nominatim(db, "search", {"q": q if "chennai" in q.lower() else f"{q}, Chennai", "countrycodes": "in",
+                                        "viewbox": f"{w},{n},{e},{s}", "bounded": 1, "limit": 6})
+        return [{"label": d.get("display_name"), "lat": float(d["lat"]), "lon": float(d["lon"]), "type": d.get("type")}
+                for d in data]
+    except GeoError:
+        return [{"label": r["label"], "lat": r["lat"], "lon": r["lon"], "type": r["type"]} for r in _photon_search(db, q)]
 
 
 def reverse_geocode(db: Session, lat: float, lon: float):
     try:
         d = nominatim(db, "reverse", {"lat": round(lat, 5), "lon": round(lon, 5), "zoom": 18, "addressdetails": 1})
     except GeoError:
-        return {}
+        try:
+            feats = photon(db, "reverse", {"lat": round(lat, 5), "lon": round(lon, 5), "lang": "en"})
+        except GeoError:
+            return {}
+        if not feats:
+            return {}
+        p = feats[0].get("properties", {})
+        parts = [p.get("housenumber"), p.get("name"), p.get("street"), p.get("district"), p.get("city"), p.get("postcode")]
+        return {"address": ", ".join(dict.fromkeys(x for x in parts if x)) or None,
+                "locality": p.get("district") or p.get("locality") or p.get("city"),
+                "pincode": (p.get("postcode") or "")[:6] or None}
     a = d.get("address", {}) if isinstance(d, dict) else {}
     return {
         "address": d.get("display_name") if isinstance(d, dict) else None,
@@ -235,7 +291,14 @@ def resolve_selection(db: Session, selection_type: str, value: str | None, cells
             cells = polygon_to_cells(mapping(to_shape(pb.geom)))
             return {"cells": cells, "label": f"{value} {pb.office_name or ''}".strip(),
                     "method": "OGD India pincode boundary"}
-        data = nominatim(db, "search", {"postalcode": value, "country": "India", "limit": 1})
+        try:
+            data = nominatim(db, "search", {"postalcode": value, "country": "India", "limit": 1})
+        except GeoError:
+            hits = _photon_search(db, value, limit=10)
+            hit = next((h for h in hits if (h.get("postcode") or "").replace(" ", "") == value), None)
+            if not hit:
+                raise GeoError(f"Couldn't find pincode {value}. Try the locality name, or pick cells.")
+            data = [{"lat": hit["lat"], "lon": hit["lon"], "via": "Photon"}]
         if not data:
             raise GeoError(f"Couldn't find pincode {value}.")
         lat, lon = float(data[0]["lat"]), float(data[0]["lon"])
@@ -243,16 +306,24 @@ def resolve_selection(db: Session, selection_type: str, value: str | None, cells
             raise GeoError(f"Pincode {value} is outside the Chennai Metropolitan Area.")
         cells = sorted(h3.grid_disk(h3.latlng_to_cell(lat, lon, SELECT_RES), 2))
         return {"cells": cells, "label": f"Pincode {value}",
-                "method": "Nominatim pincode centroid + 2-ring hex buffer (~2 km radius)"}
+                "method": f"{data[0].get('via', 'Nominatim')} pincode centroid + 2-ring hex buffer (~2 km radius)"}
 
     # locality
     s, w, n, e = CMA_BBOX
-    data = nominatim(
-        db,
-        "search",
-        {"q": f"{value}, Chennai", "countrycodes": "in", "viewbox": f"{w},{n},{e},{s}", "bounded": 1,
-         "limit": 1, "polygon_geojson": 1},
-    )
+    try:
+        data = nominatim(
+            db,
+            "search",
+            {"q": f"{value}, Chennai", "countrycodes": "in", "viewbox": f"{w},{n},{e},{s}", "bounded": 1,
+             "limit": 1, "polygon_geojson": 1},
+        )
+    except GeoError:
+        hits = _photon_search(db, value, limit=3)
+        if not hits:
+            raise GeoError(f"Couldn't find '{value}' in Chennai. Check the spelling or pick cells.")
+        h = hits[0]
+        cells, method = _cells_from_extent(h["lat"], h["lon"], h["extent"])
+        return {"cells": cells, "label": h["name"] or value, "method": method}
     if not data:
         raise GeoError(f"Couldn't find '{value}' in Chennai.")
     d = data[0]
