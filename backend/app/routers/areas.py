@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 
 from ..auth import BD_MANAGER, current_user, require
 from ..db import get_db
-from ..models import AreaReport, OsmPoi, User
+from ..models import AreaReport, OsmPoi, User, utcnow
 from ..serial import geojson, point, ts
 from ..services import geo, jobs
 from ..services.analysis import run_area_analysis
@@ -89,8 +89,9 @@ def retry(rid: int, _=Depends(require(BD_MANAGER)), db: Session = Depends(get_db
     r = db.get(AreaReport, rid)
     if not r:
         raise HTTPException(404)
-    if r.status not in ("failed",):
-        raise HTTPException(409, "Only failed analyses can be retried")
+    stuck = r.status == "queued" and (utcnow() - r.created_at).total_seconds() > 180
+    if r.status != "failed" and not stuck:
+        raise HTTPException(409, "Only failed (or stuck) analyses can be retried")
     r.status, r.progress, r.error = "queued", 0, None
     db.commit()
     jobs.submit(run_area_analysis, r.id)

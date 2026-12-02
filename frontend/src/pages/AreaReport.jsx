@@ -50,6 +50,9 @@ export default function AreaReport() {
               <div className="muted" style={{ fontSize: '.85rem' }}>
                 Public OSM servers can take 20–90 s for a large area. You can leave this page; the report is saved and you'll get a notification.
               </div>
+              {isMgr && r.status === 'queued' && Date.now() - new Date(r.created_at).getTime() > 180000 && (
+                <button disabled={busy} onClick={() => act(async () => { await api(`/api/areas/${id}/retry`, { method: 'POST' }); reload() })}>Stuck in the queue? Start it now</button>
+              )}
             </>
           )}
         </div>

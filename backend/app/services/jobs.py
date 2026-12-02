@@ -11,7 +11,7 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 
 log = logging.getLogger("jobs")
-_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="job")
+_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="job")  # small: free hosts have 512 MB
 SYNC = {"enabled": False}  # tests run jobs inline
 
 

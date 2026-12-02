@@ -8,6 +8,7 @@ Every download is logged in osm_fetch; a later request whose bbox is ST_Covered 
 download is served from the database (spatial cache).
 """
 
+import gc
 import hashlib
 import math
 import random
@@ -248,48 +249,88 @@ def snap_bbox(bbox, step=0.01):
             math.ceil(n / step) * step, math.ceil(e / step) * step)
 
 
-def ensure_osm(db: Session, bbox) -> dict:
-    """Make sure osm_poi/osm_road hold fresh data for bbox. Returns provenance info."""
-    s = get_settings()
-    bbox = snap_bbox(bbox)
-    max_age = utcnow() - timedelta(days=s.osm_cache_days)
-    hit = db.execute(
+TILE_DEG = 0.02  # ~2.2 km x 2.2 km. Small tiles keep each Overpass response (and RAM) small.
+
+
+def _tiles(bbox):
+    s, w, n, e = bbox
+    out, lat = [], s
+    while lat < n - 1e-9:
+        lon = w
+        while lon < e - 1e-9:
+            out.append((round(lat, 4), round(lon, 4), round(min(lat + TILE_DEG, n), 4), round(min(lon + TILE_DEG, e), 4)))
+            lon += TILE_DEG
+        lat += TILE_DEG
+    return out
+
+
+def _fresh_fetch(db, tile, max_age):
+    return db.execute(
         select(OsmFetch).where(
             OsmFetch.kind == "pois_roads",
             OsmFetch.fetched_at >= max_age,
-            func.ST_Covers(OsmFetch.bbox, func.ST_GeomFromEWKT(bbox_wkt(bbox))),
+            func.ST_Covers(OsmFetch.bbox, func.ST_GeomFromEWKT(bbox_wkt(tile))),
         ).order_by(OsmFetch.fetched_at.desc()).limit(1)
     ).scalar_one_or_none()
-    if hit:
-        return {"source": hit.source, "fetched_at": hit.fetched_at.isoformat(), "cached": True,
-                "endpoint": hit.endpoint, "elements": hit.element_count}
 
-    if s.offline_demo:
-        elements, endpoint, source = synthetic_elements(bbox), "synthetic-generator", "synthetic"
-    else:
-        data, endpoint = _post_overpass(_overpass_query(bbox))
-        elements, source = data.get("elements", []), "overpass"
-        if data.get("remark") and "error" in data["remark"].lower():
-            raise OsmError("Overpass returned a partial result: " + data["remark"][:200])
 
+def _ingest(db, elements, source, now):
     pois, roads = parse_elements(elements)
-    now = utcnow()
-    for chunk in _chunks(pois, 1000):
+    for chunk in _chunks(pois, 500):
         stmt = insert(OsmPoi).values([{**p, "source": source, "fetched_at": now} for p in chunk])
         db.execute(stmt.on_conflict_do_update(index_elements=["osm_key"], set_={
             c: stmt.excluded[c] for c in ("category", "subcategory", "name", "brand", "tags", "geom", "h3_9",
                                           "source", "fetched_at")}))
-    for chunk in _chunks(roads, 1000):
+    for chunk in _chunks(roads, 500):
         stmt = insert(OsmRoad).values([{**r, "source": source, "fetched_at": now} for r in chunk])
         db.execute(stmt.on_conflict_do_update(index_elements=["osm_id"], set_={
             c: stmt.excluded[c] for c in ("road_class", "highway", "name", "geom", "length_m", "h3_9",
                                           "source", "fetched_at")}))
-    f = OsmFetch(kind="pois_roads", bbox=bbox_wkt(bbox), source=source, endpoint=endpoint,
-                 element_count=len(elements), fetched_at=now)
-    db.add(f)
-    db.commit()
-    return {"source": source, "fetched_at": now.isoformat(), "cached": False, "endpoint": endpoint,
-            "elements": len(elements), "pois": len(pois), "roads": len(roads)}
+    return len(pois), len(roads)
+
+
+def ensure_osm(db: Session, bbox) -> dict:
+    """Make sure osm_poi/osm_road hold fresh data for bbox. Downloads tile by tile (each tile is
+    committed and logged), so memory stays small on a 512 MB free instance and a failure halfway
+    resumes from the next missing tile. Returns provenance info."""
+    s = get_settings()
+    bbox = snap_bbox(bbox, TILE_DEG)
+    max_age = utcnow() - timedelta(days=s.osm_cache_days)
+    hit = _fresh_fetch(db, bbox, max_age)
+    if hit:
+        return {"source": hit.source, "fetched_at": hit.fetched_at.isoformat(), "cached": True,
+                "endpoint": hit.endpoint, "elements": hit.element_count}
+
+    total = {"elements": 0, "pois": 0, "roads": 0, "tiles": 0, "tiles_cached": 0}
+    source, endpoint, last = None, None, None
+    for tile in _tiles(bbox):
+        cached = _fresh_fetch(db, tile, max_age)
+        if cached:
+            total["tiles_cached"] += 1
+            source, last = cached.source, cached.fetched_at
+            continue
+        if s.offline_demo:
+            elements, endpoint, source = synthetic_elements(tile), "synthetic-generator", "synthetic"
+        else:
+            data, endpoint = _post_overpass(_overpass_query(tile))
+            if data.get("remark") and "error" in data["remark"].lower():
+                raise OsmError("Overpass returned a partial result: " + data["remark"][:200])
+            elements, source = data.get("elements", []), "overpass"
+            del data
+        now = utcnow()
+        np_, nr = _ingest(db, elements, source, now)
+        db.add(OsmFetch(kind="pois_roads", bbox=bbox_wkt(tile), source=source, endpoint=endpoint,
+                        element_count=len(elements), fetched_at=now))
+        db.commit()
+        total["elements"] += len(elements)
+        total["pois"] += np_
+        total["roads"] += nr
+        total["tiles"] += 1
+        last = now
+        del elements
+        gc.collect()
+    return {"source": source, "fetched_at": last.isoformat() if last else None,
+            "cached": total["tiles"] == 0, "endpoint": endpoint, **total}
 
 
 def building_count(db: Session, bbox):
